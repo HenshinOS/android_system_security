@@ -54,9 +54,10 @@ use crate::{globals::get_keymint_device, id_rotation::IdRotationState};
 use android_hardware_security_keymint::aidl::android::hardware::security::keymint::{
     Algorithm::Algorithm, AttestationKey::AttestationKey, Certificate::Certificate,
     HardwareAuthenticatorType::HardwareAuthenticatorType, IKeyMintDevice::IKeyMintDevice,
-    KeyCreationResult::KeyCreationResult, KeyFormat::KeyFormat,
-    KeyMintHardwareInfo::KeyMintHardwareInfo, KeyOrigin::KeyOrigin, KeyParameter::KeyParameter,
-    KeyParameterValue::KeyParameterValue, SecurityLevel::SecurityLevel, Tag::Tag,
+    KeyCharacteristics::KeyCharacteristics, KeyCreationResult::KeyCreationResult,
+    KeyFormat::KeyFormat, KeyMintHardwareInfo::KeyMintHardwareInfo, KeyOrigin::KeyOrigin,
+    KeyParameter::KeyParameter, KeyParameterValue::KeyParameterValue,
+    SecurityLevel::SecurityLevel, Tag::Tag,
 };
 use android_hardware_security_keymint::binder::{BinderFeatures, Strong, ThreadState};
 use android_security_metrics::aidl::android::security::metrics::OperationType::OperationType;
@@ -69,7 +70,7 @@ use android_system_keystore2::aidl::android::system::keystore2::{
 };
 use anyhow::{anyhow, Context, Result};
 use log::error;
-use postprocessor_client::process_certificate_chain;
+use postprocessor_client::{generate_software_attestation, process_certificate_chain};
 use rkpd_client::store_rkpd_attestation_key;
 use rustutils::android::system_properties::read_bool;
 use std::convert::TryInto;
@@ -94,6 +95,56 @@ pub struct KeystoreSecurityLevel {
 
 // Blob of 32 zeroes used as empty masking key.
 static ZERO_BLOB_32: &[u8] = &[0; 32];
+
+/// Attestation-only KeyMint tags that describe the certificate rather than the key
+/// itself; these must be stripped before importing a software-generated key.
+fn is_attestation_tag(tag: Tag) -> bool {
+    tag == Tag::ATTESTATION_CHALLENGE
+        || tag == Tag::ATTESTATION_APPLICATION_ID
+        || tag == Tag::ATTESTATION_ID_BRAND
+        || tag == Tag::ATTESTATION_ID_DEVICE
+        || tag == Tag::ATTESTATION_ID_PRODUCT
+        || tag == Tag::ATTESTATION_ID_SERIAL
+        || tag == Tag::ATTESTATION_ID_IMEI
+        || tag == Tag::ATTESTATION_ID_SECOND_IMEI
+        || tag == Tag::ATTESTATION_ID_MEID
+        || tag == Tag::ATTESTATION_ID_MANUFACTURER
+        || tag == Tag::ATTESTATION_ID_MODEL
+        || tag == Tag::DEVICE_UNIQUE_ATTESTATION
+        || tag == Tag::CERTIFICATE_SERIAL
+        || tag == Tag::CERTIFICATE_SUBJECT
+        || tag == Tag::CERTIFICATE_NOT_BEFORE
+        || tag == Tag::CERTIFICATE_NOT_AFTER
+}
+
+/// True when KeyMint rejected generation because hardware attestation is not
+/// available (-10003, the provisioning errors, or a secure-world comms failure),
+/// so a software fallback is appropriate.
+fn is_attestation_unavailable(e: &anyhow::Error) -> bool {
+    match e.downcast_ref::<crate::error::Error>() {
+        Some(crate::error::Error::Km(code)) => {
+            *code == ErrorCode(-10003)
+                || *code == ErrorCode::ATTESTATION_KEYS_NOT_PROVISIONED
+                || *code == ErrorCode::ATTESTATION_IDS_NOT_PROVISIONED
+                || *code == ErrorCode::SECURE_HW_COMMUNICATION_FAILED
+        }
+        _ => false,
+    }
+}
+
+/// Trickystore's TEE-health probes generate keys solely to observe whether the hardware
+/// can attest (and to extract the verified-boot hash from a real attestation). They must
+/// reflect the real hardware state: if the software fallback fires for them, the probe
+/// "probe succeeds" and, worse, the Java certificate generator that the fallback invokes
+/// re-runs the same boot-hash probe, recursing (and deadlocking) across the keystore2 ->
+/// system_server binder boundary during boot. Skip the fallback for these probe aliases.
+fn is_internal_tee_probe_alias(alias: Option<&str>) -> bool {
+    matches!(
+        alias,
+        Some(a) if a.starts_with("trickystore_attestation_key")
+            || a.starts_with("TrickyStoreTeeCheck")
+    )
+}
 
 impl KeystoreSecurityLevel {
     /// Creates a new security level instance wrapped in a
@@ -345,8 +396,29 @@ impl KeystoreSecurityLevel {
             .unwrap_key_if_required(&blob_metadata, km_blob)
             .context(ks_err!("Failed to handle super encryption."))?;
 
-        let (begin_result, upgraded_blob) = self
-            .upgrade_keyblob_if_required_with(
+        // A software-backed broken-TEE key (see crate::sw_op) carries its private key in the
+        // blob and never touches the hardware KeyMint, so its operations run in software and
+        // the blob is never upgraded.
+        let (begin_result, upgraded_blob) = if crate::sw_op::is_software_key_blob(&km_blob) {
+            let authorizations: Vec<KmKeyParameter> = match &key_properties {
+                Some((_, props)) => {
+                    props.iter().map(|kp| kp.clone().into_key_parameter()).collect()
+                }
+                None => Vec::new(),
+            };
+            (
+                crate::sw_op::begin_software_operation(
+                    purpose,
+                    &km_blob,
+                    operation_parameters,
+                    &authorizations,
+                )
+                .map_err(Error::Km)
+                .context(ks_err!("Failed to begin software operation."))?,
+                None,
+            )
+        } else {
+            self.upgrade_keyblob_if_required_with(
                 key_id_guard,
                 &km_blob,
                 blob_metadata.km_uuid().copied(),
@@ -383,7 +455,8 @@ impl KeystoreSecurityLevel {
                     }
                 },
             )
-            .context(ks_err!("Failed to begin operation."))?;
+            .context(ks_err!("Failed to begin operation."))?
+        };
 
         let operation_challenge =
             auth_info.finalize_create_authorization(Challenge(begin_result.challenge));
@@ -681,6 +754,77 @@ impl KeystoreSecurityLevel {
         })
     }
 
+    /// When the cert processor is enabled, route the freshly generated attestation
+    /// certificate chain through the external `rkp_cert_processor.service` so a
+    /// keybox service can replace the leaf and its chain consistently. This makes the
+    /// generateKey reply agree with the stored (getKeyEntry) chain, instead of
+    /// diverging when only the Java layer re-signs the leaf.
+    fn maybe_post_process_attestation_chain(
+        &self,
+        creation_result: KeyCreationResult,
+    ) -> KeyCreationResult {
+        if read_bool("remote_provisioning.use_cert_processor", true).unwrap_or(true) {
+            let _wp = self.watch_millis(
+                concat!(
+                    "KeystoreSecurityLevel::generate_key: ",
+                    "calling KeystorePostProcessor::process_certificate_chain",
+                ),
+                1000, // Post processing may take a little while due to an external call.
+            );
+            let mut result = creation_result;
+            result.certificateChain =
+                process_certificate_chain(result.certificateChain, Vec::new());
+            result
+        } else {
+            creation_result
+        }
+    }
+
+    /// Generates a software key plus a keybox-signed certificate chain when the hardware
+    /// KeyMint cannot attest (its attestation key is unusable). The Java certificate
+    /// processor produces the PKCS#8 key and the chain. Rather than importing the key into
+    /// the unusable hardware KeyMint, keep it as a software key blob (see [`crate::sw_op`])
+    /// so that its crypto operations run in software. This lets the key honour the KeyMint
+    /// crypto contract its certificate is signed against - notably RSA-OAEP with a
+    /// configurable MGF1 digest - which a legacy Keymaster HAL cannot perform.
+    fn generate_software_attested_key(
+        &self,
+        caller_uid: AppUid,
+        params: &[KeyParameter],
+    ) -> Result<KeyCreationResult> {
+        let material = generate_software_attestation(
+            params,
+            self.security_level,
+            caller_uid.0 as u32,
+        )
+        .context(ks_err!("Trying to generate a software attestation."))?;
+
+        // The characteristics describe the key itself, so drop the certificate-only
+        // attestation tags but keep the requested crypto parameters (algorithm, digests,
+        // paddings, MGF1 digest, ...) and record a GENERATED origin. getKeyCharacteristics
+        // reads these back, and they must agree with the operations served from crate::sw_op.
+        let mut authorizations: Vec<KeyParameter> =
+            params.iter().filter(|p| !is_attestation_tag(p.tag)).cloned().collect();
+        if !authorizations.iter().any(|kp| kp.tag == Tag::ORIGIN) {
+            authorizations.push(KeyParameter {
+                tag: Tag::ORIGIN,
+                value: KeyParameterValue::Origin(KeyOrigin::GENERATED),
+            });
+        }
+
+        Ok(KeyCreationResult {
+            keyBlob: crate::sw_op::encode_software_key_blob(&material.keyData),
+            keyCharacteristics: vec![KeyCharacteristics {
+                securityLevel: self.security_level,
+                authorizations,
+            }],
+            certificateChain: vec![
+                Certificate { encodedCertificate: material.certificate },
+                Certificate { encodedCertificate: material.certificateChain },
+            ],
+        })
+    }
+
     fn generate_key(
         &self,
         key: &KeyDescriptor,
@@ -755,7 +899,8 @@ impl KeystoreSecurityLevel {
                       attestation key, params: {:?}.",
                     log_security_safe_params(&params)
                 ))
-                .map(|(result, _)| result),
+                .map(|(result, _)| result)
+                .map(|result| self.maybe_post_process_attestation_chain(result)),
             Some(AttestationKeyInfo::RkpdProvisioned { attestation_key, attestation_certs }) => {
                 self.upgrade_rkpd_keyblob_if_required_with(&attestation_key.keyBlob, &[], |blob| {
                     let dynamic_attest_key = Some(AttestationKey {
@@ -775,7 +920,7 @@ impl KeystoreSecurityLevel {
                     log_security_safe_params(&params)
                 ))
                 .map(|(mut result, _)| {
-                    if read_bool("remote_provisioning.use_cert_processor", false).unwrap_or(false) {
+                    if read_bool("remote_provisioning.use_cert_processor", true).unwrap_or(true) {
                         let _wp = self.watch_millis(
                             concat!(
                                 "KeystoreSecurityLevel::generate_key (RkpdProvisioned): ",
@@ -802,11 +947,29 @@ impl KeystoreSecurityLevel {
                     result
                 })
             }
-            None => self.generate_key_and_retry_on_att_id_mismatch(&params, None).context(ks_err!(
-                "While generating without a provided \
-                 attestation key and params: {:?}.",
-                log_security_safe_params(&params)
-            )),
+            None => self
+                .generate_key_and_retry_on_att_id_mismatch(&params, None)
+                .context(ks_err!(
+                    "While generating without a provided \
+                     attestation key and params: {:?}.",
+                    log_security_safe_params(&params)
+                ))
+                .map(|result| self.maybe_post_process_attestation_chain(result)),
+        };
+
+        let creation_result = match creation_result {
+            Err(e)
+                if is_attestation_unavailable(&e)
+                    && !is_internal_tee_probe_alias(key.alias.as_deref()) =>
+            {
+                // The processor declines callers that are not TrickyStore targets; keep
+                // the original KeyMint error for them so they see the stock answer.
+                self.generate_software_attested_key(caller_uid, &params).map_err(|fallback| {
+                    log::warn!("Software attestation fallback unavailable: {:?}", fallback);
+                    e
+                })
+            }
+            other => other,
         }
         .context(ks_err!())?;
 
@@ -1168,6 +1331,12 @@ impl KeystoreSecurityLevel {
 
         check_key_permission(KeyPerm::Delete, key, &None)
             .context(ks_err!("delete_key: Checking delete permissions"))?;
+
+        // A software-backed key lives only in the database; the hardware KeyMint has no
+        // record of it, so there is nothing to delete there.
+        if crate::sw_op::is_software_key_blob(key_blob) {
+            return Ok(());
+        }
 
         let km_dev = &self.keymint;
         {
